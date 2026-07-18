@@ -1,0 +1,6 @@
+# Orion-Maestro review evidence (never tracked)
+.orion-maestro/
+
+# OS / editor noise
+.DS_Store
+*.swp
