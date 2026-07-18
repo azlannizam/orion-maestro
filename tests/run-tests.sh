@@ -107,6 +107,7 @@ printf 'ORION_VERDICT: APPROVE\r\n'                          > "$F/crlf.txt"
 printf 'ORION_VERDICT:\r APPROVE\n'                          > "$F/crinject.txt"
 printf '  ORION_VERDICT: APPROVE\n'                          > "$F/leadspace.txt"
 printf 'ORION_VERDICT: APPROVE  \n'                          > "$F/trailspace.txt"
+printf 'ORION_VERDICT:\000 APPROVE\n'                        > "$F/nul.txt"
 
 runx "parser APPROVE"              0  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/approve.txt"
 assert_contains "parser APPROVE token" "APPROVE"
@@ -128,6 +129,7 @@ runx "parser CRLF normal -> 0"      0  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/
 runx "parser embedded-CR inject -> 32" 32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/crinject.txt"
 runx "parser leading space -> 32"   32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/leadspace.txt"
 runx "parser trailing space -> 32"  32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/trailspace.txt"
+runx "parser NUL/binary file -> 32" 32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/nul.txt"
 runx "parser no-arg usage -> 2"     2  env "PATH=$SAFE_PATH" bash "$PARSER"
 runx "parser missing-file -> 2"     2  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/does-not-exist.txt"
 
@@ -136,6 +138,11 @@ set +e
 OUT_LAST="$(printf 'ORION_VERDICT: APPROVE\n' | env "PATH=$SAFE_PATH" bash "$PARSER" - 2>&1)"; rc=$?
 set -e
 check "parser stdin APPROVE" 0 "$rc"
+
+set +e
+OUT_LAST="$(printf 'ORION_VERDICT:\000 APPROVE\n' | env "PATH=$SAFE_PATH" bash "$PARSER" - 2>&1)"; rc=$?
+set -e
+check "parser stdin NUL -> 32" 32 "$rc"
 
 echo
 # ---------------------------------------------------------------------------
@@ -198,6 +205,25 @@ runx "bridge secret in diff + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOC
 grep -q '<<redacted' "$EVRED/diff.patch" 2>/dev/null && check "diff.patch redacted" 0 0 || check "diff.patch redacted" 0 1
 LC_ALL=C grep -q 'AKIA1234567890ABCDEF' "$EVRED/diff.patch" 2>/dev/null && check "raw secret absent in diff.patch" 0 1 || check "raw secret absent in diff.patch" 0 0
 LC_ALL=C grep -q 'AKIA1234567890ABCDEF' "$EVRED/prompt.txt" 2>/dev/null && check "raw secret absent in prompt.txt" 0 1 || check "raw secret absent in prompt.txt" 0 0
+
+# multi-line PEM key in the diff: BEGIN..END span must be fully redacted (no body leak)
+REPO4="${WORK}/repo4"; mkrepo_with_change "$REPO4"
+printf '# WO4\nIn scope: x\n' > "$REPO4/wo.md"
+{ printf -- '-----BEGIN RSA PRIVATE KEY-----\n'
+  printf 'FAKEKEYBODYLINE0000000000000000\n'
+  printf 'FAKEKEYBODYLINE1111111111111111\n'
+  printf -- '-----END RSA PRIVATE KEY-----\n'; } > "$REPO4/id_rsa"
+git_here "$REPO4" add id_rsa wo.md; git_here "$REPO4" commit -q -m 'add key'
+runx "bridge PEM key in diff -> 50" 50 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO4/wo.md" --commit HEAD --repo "$REPO4" --evidence-dir "$(ev)"
+EVPEM="$(ev)"
+runx "bridge PEM + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO4/wo.md" --commit HEAD --repo "$REPO4" --evidence-dir "$EVPEM" --allow-secrets
+LC_ALL=C grep -q 'FAKEKEYBODYLINE' "$EVPEM/diff.patch" 2>/dev/null && check "PEM body redacted in diff.patch" 0 1 || check "PEM body redacted in diff.patch" 0 0
+LC_ALL=C grep -q 'FAKEKEYBODYLINE' "$EVPEM/prompt.txt" 2>/dev/null && check "PEM body redacted in prompt.txt" 0 1 || check "PEM body redacted in prompt.txt" 0 0
+
+# binary / NUL work order is refused
+printf 'binary\000content\n' > "$REPO/binwo.md"
+runx "bridge binary/NUL work-order -> 2" 2 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$REPO/binwo.md" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
+rm -f "$REPO/binwo.md"
 
 # relative work-order path must resolve against --repo, not the caller's CWD
 set +e

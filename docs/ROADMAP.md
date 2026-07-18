@@ -21,8 +21,13 @@ verdict, one structured handoff — stopping before merge/deploy.
    costs a rerun).
 4. **Secret scan is heuristic.** The pre-send scan catches common secret shapes
    (private-key headers, AWS keys, Slack tokens, `api_key`/`password`-style
-   assignments). It is not exhaustive and can false-positive; `--allow-secrets`
-   is the manual override. It does not redact — it aborts.
+   assignments). It is not exhaustive and can false-positive. By default a hit
+   aborts (exit 50) before anything is persisted or sent. `--allow-secrets`
+   proceeds but redacts the flagged lines (and complete PEM key spans) in both
+   the persisted evidence and the reviewer prompt, so a raw secret is never
+   written or transmitted. Binary/NUL inputs are refused (cannot be safely
+   line-scanned). The redaction is line/span heuristic, not a guaranteed
+   scrubber; keep real secrets out of work orders and diffs.
 5. **Work order must live inside the target repo.** External or symlinked work
    orders are refused (an anti-exfiltration boundary). Cross-repo work orders are
    not supported in OM-1.

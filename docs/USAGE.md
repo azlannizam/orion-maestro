@@ -58,8 +58,9 @@ path or ID); external paths and symlinks are refused.
 ### Options
 
 `--repo <dir>` (default: current git toplevel), `--evidence-dir <dir>`,
-`--model <name>`, `--allow-secrets` (proceed even if the secret scan flags the
-inputs), `--dry-run` (build prompt + diff evidence, print the command that would
+`--model <name>`, `--allow-secrets` (proceed despite a secret-scan hit, with the
+flagged lines and complete PEM key spans **redacted** before they are persisted
+or sent), `--dry-run` (build prompt + diff evidence, print the command that would
 run, do not invoke Codex).
 
 ### Verdict → exit code
@@ -96,12 +97,13 @@ tracked — with restrictive permissions (`umask 077`):
 
 ```
 prompt.txt        the exact reviewer prompt (work order + diff, as data)
-diff.patch        the reviewed diff
+work-order.txt    the embedded work order (redacted if --allow-secrets fired)
+diff.patch        the reviewed diff (redacted if --allow-secrets fired)
 last-message.txt  Codex's final message (parsed for the verdict)
 events.jsonl      Codex event stream
 codex.stderr      Codex stderr (diagnostics)
 verdict.txt       the parsed verdict
-meta.json         run metadata
+meta.json         run metadata (includes redacted: true/false)
 ```
 
 Reference this path in the completion report. Evidence lives under the git

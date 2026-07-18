@@ -51,13 +51,28 @@ if [ "$#" -lt 1 ]; then
 fi
 
 src="$1"
+TMP_IN=""
+cleanup_in() { [ -n "$TMP_IN" ] && rm -f "$TMP_IN" 2>/dev/null || true; }
+trap cleanup_in EXIT
+
 if [ "$src" = "-" ]; then
-  content="$(cat)"
+  TMP_IN="$(mktemp 2>/dev/null || mktemp -t orionverdict)"
+  cat > "$TMP_IN"
+  src="$TMP_IN"
 elif [ -f "$src" ]; then
-  content="$(cat -- "$src")"
+  :
 else
   die "input file not found: $src" 2
 fi
+
+# Reject NUL/binary input. Bash command substitution silently DROPS NUL bytes, so
+# without this an input like "ORION_VERDICT:<NUL> APPROVE" would collapse to the
+# exact token and be approved. Fail closed on any NUL byte.
+if [ "$(LC_ALL=C tr -cd '\000' < "$src" | wc -c | tr -d '[:space:]')" != "0" ]; then
+  die "invalid: input contains NUL/binary bytes (refused)" 32
+fi
+
+content="$(cat -- "$src")"
 
 # ---- 1. Detect ALL marker-looking lines (tolerant, case-insensitive). ------
 # Leading decoration (whitespace, >, *, #, _, backtick, -) then the marker word

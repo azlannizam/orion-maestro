@@ -109,11 +109,14 @@ You can also parse a captured review message directly:
 
 Each review writes to `<git-dir>/orion-maestro/reviews/<timestamp>-<sha>/` in the
 target repo by default — under the repository's git directory, which is never
-tracked — with restrictive permissions: `prompt.txt`, `diff.patch`,
-`last-message.txt`, `events.jsonl`, `codex.stderr`, `verdict.txt`, `meta.json`.
-Reference this path in the completion report. If you override `--evidence-dir`
-into the working tree, keep it out of commits. The work order and diff are
-secret-scanned before they are sent to Codex; a hit aborts (fail closed).
+tracked — with restrictive permissions: `prompt.txt`, `work-order.txt`,
+`diff.patch`, `last-message.txt`, `events.jsonl`, `codex.stderr`, `verdict.txt`,
+`meta.json`. Reference this path in the completion report. If you override
+`--evidence-dir` into the working tree, keep it out of commits. The work order
+and diff are secret-scanned (on a secured temp) before anything is persisted or
+sent; a hit aborts fail-closed (exit 50), or with `--allow-secrets` proceeds with
+the flagged lines and complete PEM key spans redacted. Binary/NUL inputs are
+refused.
 
 ## Templates
 

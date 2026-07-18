@@ -52,8 +52,10 @@ Runs from the target repository. Responsibilities:
    external paths and symlinks are refused.
 2. Validate the diff selector (reject option-like values) and resolve it to real
    commit SHAs with `git rev-parse --end-of-options` before computing the diff.
-3. Scan the work order and diff for secrets; abort (exit 50) on a hit unless
-   `--allow-secrets`.
+3. On a secured temp (before persisting anything): refuse binary/NUL inputs, and
+   scan the work order and diff for secrets — abort (exit 50) on a hit, or with
+   `--allow-secrets` proceed with the flagged lines and complete PEM key spans
+   redacted in both evidence and prompt.
 4. Build a reviewer prompt that embeds the work order and diff **as data**, with
    a strict output contract (one final `ORION_VERDICT:` line).
 5. Invoke `codex exec --sandbox read-only`, capturing the final message via

@@ -72,15 +72,26 @@ with restrictive permissions (`umask 077`, evidence dirs `chmod 700`). If a
 caller overrides `--evidence-dir` into the working tree, the bridge warns when
 the path is not git-ignored.
 
-### 7. Secrets are scanned and fail closed
+### 7. Secrets are scanned before persist/send, and fail closed
 
-Before the work order and diff are sent to Codex, the bridge scans both for
-obvious secrets (private-key headers, AWS access keys, Slack tokens, and
-`api_key`/`password`/`*_secret`/`access_token`-style assignments). A hit
-**aborts** the review (exit 50) and echoes only the file name, never the secret.
-Use `--allow-secrets` only for a confirmed false positive. Still: do not place
-real credentials into a work order, a diff, or an evidence directory — the work
-order and diff are embedded into the reviewer prompt verbatim.
+Before the work order and diff are persisted to evidence or sent to Codex, the
+bridge scans both (on a secured temp) for obvious secrets: private-key headers,
+AWS access keys, Slack tokens, and `api_key`/`password`/`*_secret`/`access_token`
+-style assignments. Behavior on a hit:
+
+- **Default:** abort (exit 50). The temp diff is removed; nothing is written to
+  evidence and nothing is sent. Only the file name is echoed, never the secret.
+- **`--allow-secrets`:** proceed, but **redact** the flagged content — single
+  matching lines are masked and complete PEM private-key blocks are masked as a
+  whole span (BEGIN..END, so the key body is never left exposed) — in both the
+  persisted `diff.patch`/`work-order.txt` and the reviewer prompt. A raw secret
+  is never written to evidence nor transmitted. `meta.json` records
+  `redacted: true`.
+- **Binary/NUL inputs** (a work order or diff containing NUL bytes) are refused
+  (exit 2): they cannot be safely line-scanned or redacted.
+
+Still: do not place real credentials into a work order or a diff — redaction is a
+heuristic safety net, not a guarantee.
 
 ## Governance
 

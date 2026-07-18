@@ -242,15 +242,31 @@ esac
 
 [ -s "$TMP_DIFF" ] || die "empty diff — nothing to review (selector: --${SELECTOR} ${SELECTOR_VALUE})" 4
 
+# --- reject binary/NUL inputs (cannot be safely line-scanned/redacted) ------
+has_nul() { [ "$(LC_ALL=C tr -cd '\000' < "$1" | wc -c | tr -d '[:space:]')" != "0" ]; }
+for f in "$WORK_ORDER_REF" "$TMP_DIFF"; do
+  if has_nul "$f"; then
+    rm -f "$TMP_DIFF"; TMP_DIFF=""
+    die "unsupported binary/NUL content in $(basename "$f") (refused); cannot safely scan/redact" 2
+  fi
+done
+
 # --- secret scan BEFORE anything is persisted or sent ----------------------
-secret_hit() { LC_ALL=C grep -qiE "$SECRET_RE" "$1" 2>/dev/null; }
-# Mask any line matching a secret pattern (grep matches; awk masks by line no).
+secret_hit() { LC_ALL=C grep -qaiE "$SECRET_RE" "$1" 2>/dev/null; }
+# Redact secrets. Single-line hits are masked by line number (grep matches,
+# reliable ERE intervals); multi-line PEM private-key blocks are masked as a
+# whole span (BEGIN..END inclusive) so the key BODY is never left exposed.
 redact_file() { # $1 in, $2 out
   local nums
-  nums="$(LC_ALL=C grep -niE "$SECRET_RE" "$1" 2>/dev/null | cut -d: -f1 | tr '\n' ' ' || true)"
-  if [ -z "$nums" ]; then cp -- "$1" "$2"; return; fi
-  awk -v nums="$nums" 'BEGIN{k=split(nums,a," ");for(i=1;i<=k;i++)if(a[i]!="")m[a[i]]=1}
-                       {if(m[FNR])print "<<redacted: possible secret>>"; else print}' "$1" > "$2"
+  nums="$(LC_ALL=C grep -naiE "$SECRET_RE" "$1" 2>/dev/null | cut -d: -f1 | tr '\n' ' ' || true)"
+  awk -v nums="$nums" '
+    BEGIN{ k=split(nums,a," "); for(i=1;i<=k;i++) if(a[i]!="") m[a[i]]=1 }
+    {
+      if ($0 ~ /BEGIN[ -~]*PRIVATE KEY/) inkey=1
+      if (m[FNR] || inkey) print "<<redacted: possible secret>>"
+      else print
+      if ($0 ~ /END[ -~]*PRIVATE KEY/) inkey=0
+    }' "$1" > "$2"
 }
 
 REDACT=0
