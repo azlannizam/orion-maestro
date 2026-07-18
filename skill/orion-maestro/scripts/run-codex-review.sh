@@ -70,7 +70,9 @@ PARSER="${SCRIPT_DIR}/parse-codex-verdict.sh"
 
 # One combined ERE for secret detection AND redaction (grep does the matching so
 # no awk interval support is required).
-SECRET_RE='BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|(aws_secret_access_key|client_secret|api[_-]?key|access[_-]?token|password|passwd|secret[_-]?key)[[:space:]]*[:=][[:space:]]*[^[:space:]]{8,}'
+# The PEM alternative is anchored to the ARMORED delimiter (five dashes on each
+# side) so prose that merely mentions "private key" does not trip detection.
+SECRET_RE='-----BEGIN[ A-Z0-9]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|(aws_secret_access_key|client_secret|api[_-]?key|access[_-]?token|password|passwd|secret[_-]?key)[[:space:]]*[:=][[:space:]]*[^[:space:]]{8,}'
 
 err()  { printf 'run-codex-review: %s\n' "$1" >&2; }
 die()  { err "$1"; exit "${2:-2}"; }
@@ -258,24 +260,25 @@ for f in "$WORK_ORDER_REF" "$TMP_DIFF"; do
 done
 
 # --- secret scan BEFORE anything is persisted or sent ----------------------
-secret_hit() { LC_ALL=C grep -qaiE "$SECRET_RE" "$1" 2>/dev/null; }
+secret_hit() { LC_ALL=C grep -qaiE -e "$SECRET_RE" "$1" 2>/dev/null; }
 # Redact secrets. Single-line hits are masked by line number (grep matches,
 # reliable ERE intervals); multi-line PEM private-key blocks are masked as a
 # whole span (BEGIN..END inclusive) so the key BODY is never left exposed.
 redact_file() { # $1 in, $2 out
   local nums
-  nums="$(LC_ALL=C grep -naiE "$SECRET_RE" "$1" 2>/dev/null | cut -d: -f1 | tr '\n' ' ' || true)"
-  # PEM span matching is CASE-INSENSITIVE (via toupper), to match the
-  # case-insensitive detection; otherwise a mixed-case BEGIN header would flag
-  # but leave the key body/END unredacted.
+  nums="$(LC_ALL=C grep -naiE -e "$SECRET_RE" "$1" 2>/dev/null | cut -d: -f1 | tr '\n' ' ' || true)"
+  # PEM span matching is CASE-INSENSITIVE (via toupper) to match detection, and
+  # is ANCHORED to the ARMORED delimiter (-----BEGIN ... PRIVATE KEY-----) so that
+  # prose merely mentioning "private key" (e.g. a commit message) does NOT start
+  # a span and mask unrelated lines.
   awk -v nums="$nums" '
     BEGIN{ k=split(nums,a," "); for(i=1;i<=k;i++) if(a[i]!="") m[a[i]]=1 }
     {
       up = toupper($0)
-      if (up ~ /BEGIN[ -~]*PRIVATE KEY/) inkey=1
+      if (up ~ /-----BEGIN[ A-Z0-9]*PRIVATE KEY-----/) inkey=1
       if (m[FNR] || inkey) print "<<redacted: possible secret>>"
       else print
-      if (up ~ /END[ -~]*PRIVATE KEY/) inkey=0
+      if (up ~ /-----END[ A-Z0-9]*PRIVATE KEY-----/) inkey=0
     }' "$1" > "$2"
 }
 

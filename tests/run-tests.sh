@@ -232,6 +232,24 @@ runx "bridge lowercase PEM + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK
 LC_ALL=C grep -q 'LOWERCASEKEYBODY' "$EVLC/diff.patch" 2>/dev/null && check "lowercase PEM body redacted in diff.patch" 0 1 || check "lowercase PEM body redacted in diff.patch" 0 0
 LC_ALL=C grep -q 'LOWERCASEKEYBODY' "$EVLC/prompt.txt" 2>/dev/null && check "lowercase PEM body redacted in prompt.txt" 0 1 || check "lowercase PEM body redacted in prompt.txt" 0 0
 
+# redaction must NOT over-mask: unrelated lines and prose mentioning "private key"
+# (without armored dashes) stay visible; only the real PEM body is redacted.
+REPO6="${WORK}/repo6"; mkrepo_with_change "$REPO6"
+printf '# WO6\nIn scope: x\n' > "$REPO6/wo.md"
+{ printf 'UNRELATED_SENTINEL_KEEP_ME\n'
+  printf 'this text mentions begin my private key as prose without dashes\n'
+  printf -- '-----BEGIN RSA PRIVATE KEY-----\n'
+  printf 'PEMBODYSENTINEL_SECRET_0000\n'
+  printf -- '-----END RSA PRIVATE KEY-----\n'
+  printf 'ANOTHER_UNRELATED_SENTINEL_KEEP\n'; } > "$REPO6/mixed.txt"
+git_here "$REPO6" add mixed.txt wo.md; git_here "$REPO6" commit -q -m 'mixed sentinels + key'
+EVMX="$(ev)"
+runx "bridge mixed sentinels + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO6/wo.md" --commit HEAD --repo "$REPO6" --evidence-dir "$EVMX" --allow-secrets
+LC_ALL=C grep -q 'PEMBODYSENTINEL_SECRET' "$EVMX/prompt.txt" 2>/dev/null && check "PEM body redacted (mixed)" 0 1 || check "PEM body redacted (mixed)" 0 0
+LC_ALL=C grep -q 'UNRELATED_SENTINEL_KEEP_ME' "$EVMX/prompt.txt" 2>/dev/null && check "unrelated line 1 visible" 0 0 || check "unrelated line 1 visible" 0 1
+LC_ALL=C grep -q 'ANOTHER_UNRELATED_SENTINEL_KEEP' "$EVMX/prompt.txt" 2>/dev/null && check "unrelated line 2 visible" 0 0 || check "unrelated line 2 visible" 0 1
+LC_ALL=C grep -q 'begin my private key as prose' "$EVMX/prompt.txt" 2>/dev/null && check "prose 'private key' line visible" 0 0 || check "prose 'private key' line visible" 0 1
+
 # binary / NUL work order is refused
 printf 'binary\000content\n' > "$REPO/binwo.md"
 runx "bridge binary/NUL work-order -> 2" 2 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$REPO/binwo.md" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
