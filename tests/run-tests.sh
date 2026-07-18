@@ -195,10 +195,9 @@ REPO3="${WORK}/repo3"; mkrepo_with_change "$REPO3"
 printf '# WO3\nIn scope: x\n' > "$REPO3/wo.md"
 printf 'aws_secret_access_key = AKIA1234567890ABCDEF\n' > "$REPO3/leak.txt"
 git_here "$REPO3" add leak.txt wo.md; git_here "$REPO3" commit -q -m 'commit with secret'
-EVAB="$(ev)"
+EVAB="${WORK}/ev-abort"; rm -rf "$EVAB"
 runx "bridge secret in diff -> 50" 50 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO3/wo.md" --commit HEAD --repo "$REPO3" --evidence-dir "$EVAB"
-if LC_ALL=C grep -rq 'AKIA1234567890ABCDEF' "$EVAB" 2>/dev/null; then check "no raw secret persisted on abort" 0 1; else check "no raw secret persisted on abort" 0 0; fi
-[ ! -f "$EVAB/diff.patch" ] && check "no diff.patch written on secret abort" 0 0 || check "no diff.patch written on secret abort" 0 1
+[ ! -d "$EVAB" ] && check "no evidence dir created on secret abort" 0 0 || check "no evidence dir created on secret abort" 0 1
 
 EVRED="$(ev)"
 runx "bridge secret in diff + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO3/wo.md" --commit HEAD --repo "$REPO3" --evidence-dir "$EVRED" --allow-secrets
@@ -219,6 +218,19 @@ EVPEM="$(ev)"
 runx "bridge PEM + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO4/wo.md" --commit HEAD --repo "$REPO4" --evidence-dir "$EVPEM" --allow-secrets
 LC_ALL=C grep -q 'FAKEKEYBODYLINE' "$EVPEM/diff.patch" 2>/dev/null && check "PEM body redacted in diff.patch" 0 1 || check "PEM body redacted in diff.patch" 0 0
 LC_ALL=C grep -q 'FAKEKEYBODYLINE' "$EVPEM/prompt.txt" 2>/dev/null && check "PEM body redacted in prompt.txt" 0 1 || check "PEM body redacted in prompt.txt" 0 0
+
+# lowercase PEM header: detection is case-insensitive, so span redaction must be too
+REPO5="${WORK}/repo5"; mkrepo_with_change "$REPO5"
+printf '# WO5\nIn scope: x\n' > "$REPO5/wo.md"
+{ printf -- '-----begin rsa private key-----\n'
+  printf 'LOWERCASEKEYBODY000000000000\n'
+  printf 'LOWERCASEKEYBODY111111111111\n'
+  printf -- '-----end rsa private key-----\n'; } > "$REPO5/id_lc"
+git_here "$REPO5" add id_lc wo.md; git_here "$REPO5" commit -q -m 'add lc key'
+EVLC="$(ev)"
+runx "bridge lowercase PEM + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO5/wo.md" --commit HEAD --repo "$REPO5" --evidence-dir "$EVLC" --allow-secrets
+LC_ALL=C grep -q 'LOWERCASEKEYBODY' "$EVLC/diff.patch" 2>/dev/null && check "lowercase PEM body redacted in diff.patch" 0 1 || check "lowercase PEM body redacted in diff.patch" 0 0
+LC_ALL=C grep -q 'LOWERCASEKEYBODY' "$EVLC/prompt.txt" 2>/dev/null && check "lowercase PEM body redacted in prompt.txt" 0 1 || check "lowercase PEM body redacted in prompt.txt" 0 0
 
 # binary / NUL work order is refused
 printf 'binary\000content\n' > "$REPO/binwo.md"

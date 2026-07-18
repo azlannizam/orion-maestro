@@ -79,8 +79,10 @@ bridge scans both (on a secured temp) for obvious secrets: private-key headers,
 AWS access keys, Slack tokens, and `api_key`/`password`/`*_secret`/`access_token`
 -style assignments. Behavior on a hit:
 
-- **Default:** abort (exit 50). The temp diff is removed; nothing is written to
-  evidence and nothing is sent. Only the file name is echoed, never the secret.
+- **Default:** abort (exit 50). The evidence directory is not created until the
+  inputs pass validation, so on abort the temp diff is removed and nothing —
+  no diff, prompt, work-order copy, or `codex.stderr` — is written to evidence,
+  and nothing is sent. Only the file name is echoed, never the secret.
 - **`--allow-secrets`:** proceed, but **redact** the flagged content — single
   matching lines are masked and complete PEM private-key blocks are masked as a
   whole span (BEGIN..END, so the key body is never left exposed) — in both the

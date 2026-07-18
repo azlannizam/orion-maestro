@@ -78,7 +78,12 @@ die()  { err "$1"; exit "${2:-2}"; }
 usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; }
 
 TMP_DIFF=""
-cleanup() { [ -n "$TMP_DIFF" ] && rm -f "$TMP_DIFF" 2>/dev/null || true; }
+TMP_ERR=""
+cleanup() {
+  [ -n "$TMP_DIFF" ] && rm -f "$TMP_DIFF" 2>/dev/null
+  [ -n "$TMP_ERR" ]  && rm -f "$TMP_ERR"  2>/dev/null
+  return 0
+}
 trap cleanup EXIT
 
 # --- parse args ------------------------------------------------------------
@@ -196,9 +201,8 @@ else
     err "warning: --evidence-dir '${EVIDENCE_DIR}' is not git-ignored; keep it out of commits."
   fi
 fi
-mkdir -p "$EVIDENCE_DIR"
-chmod 700 "$EVIDENCE_DIR" 2>/dev/null || true
-
+# Evidence file PATHS (the directory is NOT created until validation passes, so
+# an abort — empty diff, binary input, secret hit — leaves nothing on disk).
 DIFF_FILE="${EVIDENCE_DIR}/diff.patch"
 WO_EMBED_FILE="${EVIDENCE_DIR}/work-order.txt"
 PROMPT_FILE="${EVIDENCE_DIR}/prompt.txt"
@@ -209,11 +213,13 @@ VERDICT_FILE="${EVIDENCE_DIR}/verdict.txt"
 META_FILE="${EVIDENCE_DIR}/meta.json"
 
 # --- compute diff into a SECURED TEMP (not yet promoted to evidence) -------
+# git stderr also goes to a temp; it is promoted to evidence only if we proceed.
 TMP_DIFF="$(mktemp 2>/dev/null || mktemp -t orionwf)"
+TMP_ERR="$(mktemp 2>/dev/null || mktemp -t orionerr)"
 case "$SELECTOR" in
   commit)
     SHA="$(resolve_commit "$SELECTOR_VALUE")"
-    git -C "$REPO" show --no-color "$SHA" > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git show failed for $SHA" 4
+    git -C "$REPO" show --no-color "$SHA" > "$TMP_DIFF" 2>>"$TMP_ERR" || die "git show failed for $SHA" 4
     ;;
   range)
     case "$SELECTOR_VALUE" in
@@ -225,18 +231,18 @@ case "$SELECTOR" in
     SA="$(resolve_commit "$A")"; SB="$(resolve_commit "$B")"
     if [ "$THREEDOT" -eq 1 ]; then
       MB="$(git -C "$REPO" merge-base "$SA" "$SB" 2>/dev/null || die "no merge base for range" 4)"
-      git -C "$REPO" diff --no-color "$MB" "$SB" > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff failed for range" 4
+      git -C "$REPO" diff --no-color "$MB" "$SB" > "$TMP_DIFF" 2>>"$TMP_ERR" || die "git diff failed for range" 4
     else
-      git -C "$REPO" diff --no-color "$SA" "$SB" > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff failed for range" 4
+      git -C "$REPO" diff --no-color "$SA" "$SB" > "$TMP_DIFF" 2>>"$TMP_ERR" || die "git diff failed for range" 4
     fi
     ;;
   base)
     SB="$(resolve_commit "$SELECTOR_VALUE")"
     MB="$(git -C "$REPO" merge-base "$SB" HEAD 2>/dev/null || die "no merge base with HEAD for base '$SELECTOR_VALUE'" 4)"
-    git -C "$REPO" diff --no-color "$MB" HEAD > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff failed for base" 4
+    git -C "$REPO" diff --no-color "$MB" HEAD > "$TMP_DIFF" 2>>"$TMP_ERR" || die "git diff failed for base" 4
     ;;
   staged)
-    git -C "$REPO" diff --no-color --staged > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff --staged failed" 4
+    git -C "$REPO" diff --no-color --staged > "$TMP_DIFF" 2>>"$TMP_ERR" || die "git diff --staged failed" 4
     ;;
 esac
 
@@ -259,13 +265,17 @@ secret_hit() { LC_ALL=C grep -qaiE "$SECRET_RE" "$1" 2>/dev/null; }
 redact_file() { # $1 in, $2 out
   local nums
   nums="$(LC_ALL=C grep -naiE "$SECRET_RE" "$1" 2>/dev/null | cut -d: -f1 | tr '\n' ' ' || true)"
+  # PEM span matching is CASE-INSENSITIVE (via toupper), to match the
+  # case-insensitive detection; otherwise a mixed-case BEGIN header would flag
+  # but leave the key body/END unredacted.
   awk -v nums="$nums" '
     BEGIN{ k=split(nums,a," "); for(i=1;i<=k;i++) if(a[i]!="") m[a[i]]=1 }
     {
-      if ($0 ~ /BEGIN[ -~]*PRIVATE KEY/) inkey=1
+      up = toupper($0)
+      if (up ~ /BEGIN[ -~]*PRIVATE KEY/) inkey=1
       if (m[FNR] || inkey) print "<<redacted: possible secret>>"
       else print
-      if ($0 ~ /END[ -~]*PRIVATE KEY/) inkey=0
+      if (up ~ /END[ -~]*PRIVATE KEY/) inkey=0
     }' "$1" > "$2"
 }
 
@@ -275,10 +285,17 @@ if secret_hit "$WORK_ORDER_REF" || secret_hit "$TMP_DIFF"; then
     REDACT=1
     err "warning: secret-shaped content detected; REDACTING flagged lines before persist/send (--allow-secrets)."
   else
-    rm -f "$TMP_DIFF"; TMP_DIFF=""
+    rm -f "$TMP_DIFF" "$TMP_ERR"; TMP_DIFF=""; TMP_ERR=""
     die "possible secret detected in the work order or diff; aborting (fail closed). Nothing was persisted or sent. Remove the secret, or pass --allow-secrets to proceed with the flagged lines redacted." 50
   fi
 fi
+
+# --- validation passed: NOW create the evidence directory ------------------
+# (Deferred to here so any earlier abort leaves nothing on disk.)
+mkdir -p "$EVIDENCE_DIR"
+chmod 700 "$EVIDENCE_DIR" 2>/dev/null || true
+cp -- "$TMP_ERR" "$STDERR_FILE" 2>/dev/null || : > "$STDERR_FILE"
+rm -f "$TMP_ERR"; TMP_ERR=""
 
 # --- promote inputs to evidence (redacted if needed) -----------------------
 if [ "$REDACT" -eq 1 ]; then
