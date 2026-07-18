@@ -4,10 +4,11 @@
 #
 # Self-contained. No network, no real Codex. Uses tests/mock-codex.sh as a
 # stand-in Codex CLI and throwaway git repos under a temp dir. Covers the full
-# work-order validation matrix:
+# work-order validation matrix plus the security hardening:
 #   fresh repo install / existing .claude / collision / missing work order /
-#   missing Codex / Codex failure / invalid / ambiguous / APPROVE /
-#   APPROVE WITH FIXES / REJECT / uninstall preserves unrelated files.
+#   external work order / option-like selector / secret abort / missing Codex /
+#   Codex failure / invalid / ambiguous / non-final / decorated verdict /
+#   APPROVE / APPROVE WITH FIXES / REJECT / uninstall preserves unrelated files.
 #
 # Runs on bash 3.2 (macOS default).
 
@@ -46,7 +47,7 @@ check() { # desc want got
     printf 'PASS  %s (exit %s)\n' "$1" "$3"; PASSN=$((PASSN+1))
   else
     printf 'FAIL  %s (want %s got %s)\n' "$1" "$2" "$3"
-    [ -n "$OUT_LAST" ] && printf '      out: %s\n' "$(printf '%s' "$OUT_LAST" | tr '\n' '|' | cut -c1-220)"
+    [ -n "$OUT_LAST" ] && printf '      out: %s\n' "$(printf '%s' "$OUT_LAST" | tr '\n' '|' | cut -c1-240)"
     FAILN=$((FAILN+1))
   fi
 }
@@ -87,7 +88,7 @@ echo "workdir: $WORK"
 echo
 
 # ---------------------------------------------------------------------------
-echo "--- verdict parser (unit) ---"
+echo "--- verdict parser (unit, strict fail-closed) ---"
 F="${WORK}/fix"; mkdir -p "$F"
 printf 'Reviewed.\nORION_VERDICT: APPROVE\n'                 > "$F/approve.txt"
 printf 'Notes.\nORION_VERDICT: APPROVE WITH FIXES\n'         > "$F/fixes.txt"
@@ -96,9 +97,12 @@ printf 'I forgot the verdict line entirely.\n'              > "$F/missing.txt"
 printf 'ORION_VERDICT: APPROVE\nORION_VERDICT: REJECT\n'     > "$F/ambiguous.txt"
 printf 'ORION_VERDICT: MAYBE LATER\n'                        > "$F/invalid.txt"
 printf 'This is NOT an APPROVE WITH FIXES case.\nORION_VERDICT: APPROVE\n' > "$F/prefix.txt"
-printf '> ORION_VERDICT: **REJECT**.\n'                      > "$F/noise.txt"
+printf '> ORION_VERDICT: **REJECT**.\n'                      > "$F/decorated.txt"
 printf '`ORION_VERDICT: APPROVE`\n'                          > "$F/fenced.txt"
 printf 'ORION_VERDICT: APPROVE\nORION_VERDICT: APPROVE\n'    > "$F/dup.txt"
+printf 'ORION_VERDICT: MAYBE\nORION_VERDICT: APPROVE\n'      > "$F/mixed.txt"
+printf 'ORION_VERDICT: APPROVE\ntrailing prose after verdict\n' > "$F/nonfinal.txt"
+printf 'orion_verdict: approve\n'                            > "$F/lower.txt"
 
 runx "parser APPROVE"              0  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/approve.txt"
 assert_contains "parser APPROVE token" "APPROVE"
@@ -107,12 +111,15 @@ assert_contains "parser FIXES token" "APPROVE WITH FIXES"
 runx "parser REJECT"               20 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/reject.txt"
 runx "parser missing -> 30"        30 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/missing.txt"
 runx "parser ambiguous -> 31"      31 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/ambiguous.txt"
-runx "parser invalid -> 32"        32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/invalid.txt"
+runx "parser invalid token -> 32"  32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/invalid.txt"
 runx "parser prefix-safety APPROVE" 0 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/prefix.txt"
 assert_contains "parser prefix token exactly APPROVE" "APPROVE"
-runx "parser markdown noise REJECT" 20 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/noise.txt"
-runx "parser fenced APPROVE"        0  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/fenced.txt"
-runx "parser duplicate-same APPROVE" 0 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/dup.txt"
+runx "parser decorated -> 32 (strict)" 32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/decorated.txt"
+runx "parser fenced -> 32 (strict)"    32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/fenced.txt"
+runx "parser duplicate markers -> 31"  31 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/dup.txt"
+runx "parser mixed valid+invalid -> 31" 31 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/mixed.txt"
+runx "parser non-final marker -> 32"   32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/nonfinal.txt"
+runx "parser lowercase -> 32 (strict)" 32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/lower.txt"
 runx "parser no-arg usage -> 2"     2  env "PATH=$SAFE_PATH" bash "$PARSER"
 runx "parser missing-file -> 2"     2  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/does-not-exist.txt"
 
@@ -144,16 +151,35 @@ runx "bridge empty final msg -> 30" 30 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=em
 runx "bridge codex failure -> 41" 41 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=fail" bash "$BRIDGE" --work-order "$WO" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
 runx "bridge codex unavailable -> 40" 40 env "PATH=$SAFE_PATH" bash "$BRIDGE" --work-order "$WO" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
 runx "bridge missing --work-order -> 2" 2 env "PATH=$MOCK_PATH" bash "$BRIDGE" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
-runx "bridge not-a-git-repo -> 3" 3 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$WO" --commit HEAD --repo "${WORK}/not-a-repo-$$" --evidence-dir "$(ev)"
+runx "bridge not-a-git-repo -> 3" 3 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$WO" --commit HEAD --repo "${WORK}/not-a-repo" --evidence-dir "$(ev)"
+
+# work order resolution: nonexistent path, external path, ID resolution
+runx "bridge nonexistent work-order path -> 2" 2 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$REPO/does-not-exist.md" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
+WO_EXT="${WORK}/external-wo.md"; printf 'external\n' > "$WO_EXT"
+runx "bridge external work-order -> 2" 2 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$WO_EXT" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
+mkdir -p "$REPO/docs-wo"; printf '# unique\nIn scope: x\n' > "$REPO/docs-wo/UNIQUEWO123.md"
+runx "bridge work-order by ID (dry-run) -> 0" 0 env "PATH=$SAFE_PATH" bash "$BRIDGE" --work-order "UNIQUEWO123" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)" --dry-run
+assert_contains "ID resolves + dry-run marker" "DRY-RUN"
+
+# option-like selector value must be refused before any git call
+runx "bridge option-like selector -> 2" 2 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$WO" --commit "-x" --repo "$REPO" --evidence-dir "$(ev)"
+
+# secret scan: fail closed, override with --allow-secrets
+WO_SECRET="${REPO}/secret-wo.md"
+printf '# WO\naws_secret_access_key = AKIA1234567890ABCDEF\n' > "$WO_SECRET"
+runx "bridge secret in work-order -> 50" 50 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$WO_SECRET" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
+runx "bridge secret + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$WO_SECRET" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)" --allow-secrets
+rm -f "$WO_SECRET"
 
 # empty diff: fresh repo with a single commit, nothing staged
 REPO2="${WORK}/repo2"; mkdir -p "$REPO2"
 git_here "$REPO2" init -q
 printf 'x\n' > "$REPO2/a.txt"; git_here "$REPO2" add a.txt; git_here "$REPO2" commit -q -m init
-runx "bridge empty diff (staged) -> 4" 4 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$WO" --staged --repo "$REPO2" --evidence-dir "$(ev)"
+printf '# WO2\n' > "$REPO2/wo.md"
+runx "bridge empty diff (staged) -> 4" 4 env "PATH=$MOCK_PATH" bash "$BRIDGE" --work-order "$REPO2/wo.md" --staged --repo "$REPO2" --evidence-dir "$(ev)"
 
-# dry run + nonexistent work order (treated as ID, warns, proceeds)
-runx "bridge dry-run + WO-by-id -> 0" 0 env "PATH=$SAFE_PATH" bash "$BRIDGE" --work-order "PROJ-999" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)" --dry-run
+# dry run with an explicit path
+runx "bridge dry-run -> 0" 0 env "PATH=$SAFE_PATH" bash "$BRIDGE" --work-order "$WO" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)" --dry-run
 assert_contains "dry-run marker" "DRY-RUN"
 
 echo

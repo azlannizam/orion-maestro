@@ -75,9 +75,13 @@ and emits one verdict.
   --commit HEAD
 ```
 
-Diff selectors (exactly one): `--commit <SHA>`, `--range <A..B>`,
+Diff selectors (exactly one): `--commit <SHA>`, `--range <A..B|A...B>`,
 `--base <BRANCH>`, or `--staged`. Useful options: `--repo <dir>`,
-`--evidence-dir <dir>`, `--model <name>`, `--dry-run`.
+`--evidence-dir <dir>`, `--model <name>`, `--allow-secrets`, `--dry-run`.
+
+The work order must resolve to exactly one readable file **inside the target
+repository** (by path or by ID). External paths and symlinks are refused, so no
+arbitrary file can be pulled into the review prompt.
 
 **Interpret the exit code** (the bridge and parser share it):
 
@@ -91,7 +95,8 @@ Diff selectors (exactly one): `--commit <SHA>`, `--range <A..B>`,
 | 32 | Invalid verdict | **Not approved.** Investigate; rerun review. |
 | 40 | Codex CLI unavailable | **Not approved.** Install/authenticate Codex; retry. |
 | 41 | Codex command failed | **Not approved.** Read `codex.stderr`; retry. |
-| 2/3/4 | Usage / not a git repo / empty diff | Fix the invocation. |
+| 50 | Secret detected in inputs | **Not approved.** Remove the secret; rerun (or `--allow-secrets` if a false positive). |
+| 2/3/4 | Usage / unresolved-or-external work order / not a git repo / empty diff | Fix the invocation. |
 
 You can also parse a captured review message directly:
 
@@ -102,10 +107,13 @@ You can also parse a captured review message directly:
 
 ## Evidence
 
-Each review writes to `.orion-maestro/reviews/<timestamp>-<sha>/` in the target
-repo (untracked by default): `prompt.txt`, `diff.patch`, `last-message.txt`,
-`events.jsonl`, `codex.stderr`, `verdict.txt`, `meta.json`. Reference this path in
-the completion report. Never commit evidence into tracked product code.
+Each review writes to `<git-dir>/orion-maestro/reviews/<timestamp>-<sha>/` in the
+target repo by default — under the repository's git directory, which is never
+tracked — with restrictive permissions: `prompt.txt`, `diff.patch`,
+`last-message.txt`, `events.jsonl`, `codex.stderr`, `verdict.txt`, `meta.json`.
+Reference this path in the completion report. If you override `--evidence-dir`
+into the working tree, keep it out of commits. The work order and diff are
+secret-scanned before they are sent to Codex; a hit aborts (fail closed).
 
 ## Templates
 

@@ -52,18 +52,35 @@ deploys — those are human decisions, explicitly out of scope.
 
 None of these are ever reported as APPROVE.
 
-### 5. Evidence stays out of tracked product code
+### 5. Inputs are validated before they touch git or Codex
 
-Evidence is written under `.orion-maestro/reviews/…` in the target repo. The
-bridge drops a `.orion-maestro/.gitignore` containing `*`, so review artifacts
-are never accidentally committed into product code.
+- **Work order containment.** The work order must resolve to exactly one
+  readable file *inside* the target repository. A path outside the repo, a
+  symlink, a missing file, or an ambiguous ID all fail closed (exit 2) — the
+  bridge will not embed an arbitrary or external file into the reviewer prompt.
+- **No git-option injection.** Diff selector values are refused if they look
+  like options (leading `-`) or contain whitespace, and are resolved to real
+  commit SHAs with `git rev-parse --verify --end-of-options` *before* any
+  `git show`/`git diff`. A value like `--output=/path` can never become a git
+  option.
 
-### 6. Secrets
+### 6. Evidence stays out of tracked product code
 
-Do not place credentials, tokens, or secrets into a work order, a diff under
-review, or an evidence directory. The bridge embeds the work order and diff into
-the reviewer prompt verbatim — treat both as if they will be read by the
-reviewer, because they will be.
+Evidence is written under the repository's git directory
+(`<git-common-dir>/orion-maestro/reviews/…`) by default, which git never tracks,
+with restrictive permissions (`umask 077`, evidence dirs `chmod 700`). If a
+caller overrides `--evidence-dir` into the working tree, the bridge warns when
+the path is not git-ignored.
+
+### 7. Secrets are scanned and fail closed
+
+Before the work order and diff are sent to Codex, the bridge scans both for
+obvious secrets (private-key headers, AWS access keys, Slack tokens, and
+`api_key`/`password`/`*_secret`/`access_token`-style assignments). A hit
+**aborts** the review (exit 50) and echoes only the file name, never the secret.
+Use `--allow-secrets` only for a confirmed false positive. Still: do not place
+real credentials into a work order, a diff, or an evidence directory — the work
+order and diff are embedded into the reviewer prompt verbatim.
 
 ## Governance
 

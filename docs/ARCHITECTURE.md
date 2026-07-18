@@ -47,25 +47,33 @@ a work order.
 
 Runs from the target repository. Responsibilities:
 
-1. Resolve the target repo (must be a git repo) and the work order (path or ID).
-2. Compute the diff for the chosen selector (`--commit` / `--range` / `--base` /
-   `--staged`) into evidence.
-3. Build a reviewer prompt that embeds the work order and diff **as data**, with
-   a strict output contract (one `ORION_VERDICT:` line).
-4. Invoke `codex exec --sandbox read-only`, capturing the final message via
-   `-o` and the event stream via `--json`.
-5. Delegate to the parser and propagate its exit code.
+1. Resolve the target repo (must be a git repo) and the work order — which must
+   resolve to exactly one readable file *contained in the repo* (path or ID);
+   external paths and symlinks are refused.
+2. Validate the diff selector (reject option-like values) and resolve it to real
+   commit SHAs with `git rev-parse --end-of-options` before computing the diff.
+3. Scan the work order and diff for secrets; abort (exit 50) on a hit unless
+   `--allow-secrets`.
+4. Build a reviewer prompt that embeds the work order and diff **as data**, with
+   a strict output contract (one final `ORION_VERDICT:` line).
+5. Invoke `codex exec --sandbox read-only`, capturing the final message via
+   `-o` and the event stream via `--json`. Evidence is written under the repo's
+   git directory (`umask 077`), which git never tracks.
+6. Delegate to the parser and propagate its exit code.
 
 Fails closed at every infrastructure edge (Codex missing → 40, Codex failed →
-41, no final message → 30).
+41, no final message → 30, secret detected → 50).
 
 ### Verdict parser (`parse-codex-verdict.sh`)
 
-The strict, security-critical core. Extracts `ORION_VERDICT:` marker lines,
-normalizes each candidate (strip markdown/quotes, trim, drop trailing period,
-uppercase), and validates against exactly three tokens by full-string equality.
-Distinct-verdict counting yields ambiguity detection. Nothing but a single,
-unambiguous, recognized token exits 0/10/20; everything else is a non-approval.
+The strict, security-critical core. It fails closed: the review output must end
+with exactly one line that equals `ORION_VERDICT: <TOKEN>` (exact case, no
+markdown, no trailing punctuation) as the final non-blank line, with no other
+marker-looking line anywhere. More than one marker → ambiguous (31); a
+decorated/lowercase/unknown/misplaced marker → invalid (32); no marker → missing
+(30). Full-string equality means `APPROVE` is never confused with the longer
+`APPROVE WITH FIXES`. Only a single, exact, correctly placed token exits
+0/10/20; everything else is a non-approval.
 
 ### Installer (`scripts/`)
 
@@ -94,10 +102,11 @@ work order ─▶ read docs ─▶ inspect repo ─▶ implement scope ─▶ ru
 | 32 | invalid verdict (fail closed) |
 | 2  | usage error |
 | 3  | not a git repository |
-| 4  | empty diff / collision (installer) |
+| 4  | invalid revision / empty diff / collision (installer) |
 | 5  | skill source missing (installer) |
 | 40 | Codex unavailable (fail closed) |
 | 41 | Codex command failed (fail closed) |
+| 50 | secret detected in inputs (fail closed) |
 
 ## Portability notes
 

@@ -46,15 +46,21 @@ After committing the change:
 | Selector | Reviews |
 |----------|---------|
 | `--commit <SHA>` | the change introduced by one commit |
-| `--range <A..B>` | `git diff A..B` |
-| `--base <BRANCH>` | current branch vs a base (`git diff BRANCH...HEAD`) |
+| `--range <A..B>` or `<A...B>` | `git diff` over the range (3-dot uses the merge base) |
+| `--base <BRANCH>` | current branch vs a base (merge-base..HEAD) |
 | `--staged` | staged changes |
+
+Selector values are validated and resolved to real commit SHAs before any git
+call, so a value that looks like a git option (e.g. `-x`) is refused. The work
+order must resolve to exactly one readable file **inside the target repo** (by
+path or ID); external paths and symlinks are refused.
 
 ### Options
 
 `--repo <dir>` (default: current git toplevel), `--evidence-dir <dir>`,
-`--model <name>`, `--dry-run` (build prompt + diff evidence, print the command
-that would run, do not invoke Codex).
+`--model <name>`, `--allow-secrets` (proceed even if the secret scan flags the
+inputs), `--dry-run` (build prompt + diff evidence, print the command that would
+run, do not invoke Codex).
 
 ### Verdict → exit code
 
@@ -68,7 +74,8 @@ that would run, do not invoke Codex).
 | 32 | invalid verdict | **Not approved** — investigate, rerun. |
 | 40 | Codex unavailable | Install/authenticate Codex, retry. |
 | 41 | Codex failed | Read `codex.stderr`, retry. |
-| 2/3/4 | usage / not-a-repo / empty diff | Fix the invocation. |
+| 50 | secret detected in inputs | Remove the secret; rerun (or `--allow-secrets` if a false positive). |
+| 2/3/4 | usage / unresolved-or-external work order / not-a-repo / empty diff | Fix the invocation. |
 
 ## 4. Parse a captured review directly
 
@@ -83,8 +90,9 @@ or ambiguous verdict is **never** treated as APPROVE.
 
 ## 5. Evidence
 
-Each review writes to `.orion-maestro/reviews/<timestamp>-<sha>/` in the target
-repo (untracked by default):
+Each review writes to `<git-dir>/orion-maestro/reviews/<timestamp>-<sha>/` in the
+target repo by default — under the repository's git directory, which is never
+tracked — with restrictive permissions (`umask 077`):
 
 ```
 prompt.txt        the exact reviewer prompt (work order + diff, as data)
@@ -96,8 +104,9 @@ verdict.txt       the parsed verdict
 meta.json         run metadata
 ```
 
-Reference this path in the completion report. Never commit evidence into tracked
-product code.
+Reference this path in the completion report. Evidence lives under the git
+directory by default so it is never committed; if you override `--evidence-dir`
+into the working tree, keep it out of commits.
 
 ## 6. Hand off
 

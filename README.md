@@ -51,8 +51,8 @@ the `orion-maestro` skill. To request a review by hand after committing:
 ```
 
 The exit code is the verdict: `0` APPROVE, `10` APPROVE WITH FIXES, `20` REJECT;
-`30/31/32` fail-closed non-approvals; `40/41` Codex unavailable/failed. Full
-table in [docs/USAGE.md](docs/USAGE.md).
+`30/31/32` fail-closed non-approvals; `40/41` Codex unavailable/failed; `50`
+secret detected in inputs. Full table in [docs/USAGE.md](docs/USAGE.md).
 
 ## Requirements
 
@@ -87,6 +87,7 @@ uninstall-preserves-unrelated-files.
 - [Usage](docs/USAGE.md)
 - [Security model](docs/SECURITY.md)
 - [Architecture](docs/ARCHITECTURE.md)
+- [Roadmap — known limitations & OM-2](docs/ROADMAP.md)
 
 ## Scope & limits
 

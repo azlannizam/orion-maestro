@@ -5,21 +5,22 @@
 # SECURITY CONTRACT (read before editing):
 #   - The input is UNTRUSTED review DATA produced by an external reviewer.
 #     This script parses it. It NEVER executes, sources, or evaluates it.
-#   - A missing, empty, malformed, or ambiguous verdict is NEVER treated as
-#     APPROVE. When in doubt, this parser fails closed (non-zero, non-approve).
+#   - The parser fails CLOSED. Anything other than a single, exact, correctly
+#     placed verdict is a NON-APPROVAL. In particular the following are NEVER
+#     APPROVE: no marker, more than one marker, a decorated/lowercase/punctuated
+#     marker, an unknown token, or a marker that is not the final content line.
 #
-# The parser looks ONLY for dedicated marker lines of the form:
+# ACCEPTANCE CONTRACT (strict):
+#   The reviewer's output must end with EXACTLY ONE line that, after trimming
+#   surrounding whitespace and a trailing CR, equals one of:
 #
-#     ORION_VERDICT: <token>
+#       ORION_VERDICT: APPROVE
+#       ORION_VERDICT: APPROVE WITH FIXES
+#       ORION_VERDICT: REJECT
 #
-# where <token> is exactly one of:
-#     APPROVE
-#     APPROVE WITH FIXES
-#     REJECT
-#
-# Any extra prose on the marker line makes that line an INVALID token (safe).
-# Because the full remainder of the line is compared for equality, "APPROVE"
-# is never confused with the longer "APPROVE WITH FIXES".
+#   That line must be the LAST non-blank line of the output, and no other line
+#   anywhere may look like an ORION_VERDICT marker. Full-string equality means
+#   "APPROVE" is never confused with the longer "APPROVE WITH FIXES".
 #
 # Usage:
 #   parse-codex-verdict.sh <file>   # read the reviewer's final message from file
@@ -31,13 +32,12 @@
 #   REJECT               -> exit 20
 #
 # On failure, prints a diagnostic to stderr, prints NOTHING to stdout, exits:
-#   missing verdict      -> exit 30
-#   ambiguous verdict    -> exit 31   (more than one distinct valid verdict)
-#   invalid verdict      -> exit 32   (marker present, token unrecognized)
+#   missing verdict      -> exit 30   (no marker line at all)
+#   ambiguous verdict    -> exit 31   (more than one marker line)
+#   invalid verdict      -> exit 32   (marker malformed, unknown, or misplaced)
 #   usage / no input     -> exit 2
 #
-# Written to run on bash 3.2 (macOS default): no mapfile, no associative
-# arrays, no `set -u` array-expansion pitfalls.
+# Written to run on bash 3.2 (macOS default): no mapfile, no associative arrays.
 
 set -eo pipefail
 
@@ -58,70 +58,41 @@ else
   die "input file not found: $src" 2
 fi
 
-# Marker lines: allow leading markdown/quote noise (spaces, >, *, #, _, `, -)
-# before the marker, then optional spaces, then a colon. Case-insensitive on
-# the marker itself; the token is validated after normalization.
-marker_re='^[[:space:]>*#_`-]*'"${MARKER}"'[[:space:]]*:'
+# ---- 1. Detect ALL marker-looking lines (tolerant, case-insensitive). ------
+# Leading decoration (whitespace, >, *, #, _, backtick, -) then the marker word
+# then optional spaces then a colon. This tolerant detector exists to COUNT
+# marker lines so we can fail closed on duplicates/decoys — not to accept them.
+detect_re='^[[:space:]>*#_`-]*'"${MARKER}"'[[:space:]]*:'
 
-raw="$(printf '%s\n' "$content" | grep -iE "$marker_re" || true)"
+marker_lines="$(printf '%s\n' "$content" | grep -niE "$detect_re" || true)"
 
-if [ -z "$raw" ]; then
+if [ -z "$marker_lines" ]; then
   die "no ${MARKER} line found in review output (treated as NON-APPROVAL)" 30
 fi
 
-# Normalize a single marker line to a canonical, uppercase token candidate.
-normalize() {
-  line="$1"
-  # Keep only the part after the FIRST colon.
-  val="${line#*:}"
-  # Strip markdown emphasis / backticks / quotes.
-  val="$(printf '%s' "$val" | sed -E 's/[`*_"'"'"']//g')"
-  # Trim leading/trailing whitespace.
-  val="$(printf '%s' "$val" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
-  # Drop a single trailing period, if present.
-  val="${val%.}"
-  # Collapse internal whitespace runs to a single space.
-  val="$(printf '%s' "$val" | tr -s '[:space:]' ' ')"
-  # Trim again (period removal may have exposed trailing space).
-  val="$(printf '%s' "$val" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
-  # Uppercase.
-  printf '%s' "$val" | tr '[:lower:]' '[:upper:]'
-}
-
-# Collect valid verdicts (newline-separated). Arrays avoided for bash 3.2.
-found=""
-while IFS= read -r line; do
-  [ -n "$line" ] || continue
-  v="$(normalize "$line")"
-  case "$v" in
-    "APPROVE"|"APPROVE WITH FIXES"|"REJECT")
-      found="${found}${v}
-"
-      ;;
-    *)
-      : # unrecognized token on a marker line — ignored here, caught below
-      ;;
-  esac
-done <<EOF
-$raw
-EOF
-
-if [ -z "$found" ]; then
-  die "found ${MARKER} line(s) but no valid token (expected: APPROVE | APPROVE WITH FIXES | REJECT)" 32
+marker_count="$(printf '%s\n' "$marker_lines" | grep -c .)"
+if [ "$marker_count" -ne 1 ]; then
+  die "ambiguous: ${marker_count} ${MARKER} marker lines found; expected exactly one" 31
 fi
 
-distinct="$(printf '%s' "$found" | sort -u | grep -c .)"
-if [ "$distinct" -ne 1 ]; then
-  offenders="$(printf '%s' "$found" | sort -u | grep . | paste -sd '|' -)"
-  die "ambiguous review output: multiple distinct verdicts found: ${offenders}" 31
+# ---- 2. The single marker must be the LAST non-blank line. ------------------
+marker_lineno="$(printf '%s\n' "$marker_lines" | head -n 1 | cut -d: -f1)"
+last_nonblank_lineno="$(printf '%s\n' "$content" | grep -nE '[^[:space:]]' | tail -n 1 | cut -d: -f1)"
+
+if [ "$marker_lineno" != "$last_nonblank_lineno" ]; then
+  die "invalid: ${MARKER} marker is not the final content line (line ${marker_lineno} of ${last_nonblank_lineno})" 32
 fi
 
-verdict="$(printf '%s' "$found" | sort -u | grep . | head -n 1)"
-printf '%s\n' "$verdict"
+# ---- 3. Strict, exact acceptance of the marker line. ------------------------
+marker_text="$(printf '%s\n' "$content" | sed -n "${marker_lineno}p")"
+# Strip a trailing CR and surrounding whitespace ONLY (no decoration stripping).
+marker_text="$(printf '%s' "$marker_text" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
 
-case "$verdict" in
-  "APPROVE")            exit 0  ;;
-  "APPROVE WITH FIXES") exit 10 ;;
-  "REJECT")             exit 20 ;;
-  *)                    die "internal: unhandled verdict '$verdict'" 32 ;;
+case "$marker_text" in
+  "ORION_VERDICT: APPROVE")            printf 'APPROVE\n';            exit 0  ;;
+  "ORION_VERDICT: APPROVE WITH FIXES") printf 'APPROVE WITH FIXES\n'; exit 10 ;;
+  "ORION_VERDICT: REJECT")             printf 'REJECT\n';             exit 20 ;;
+  *)
+    die "invalid: marker line is not an exact verdict (got: '${marker_text}')" 32
+    ;;
 esac
