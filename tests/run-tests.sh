@@ -103,6 +103,10 @@ printf 'ORION_VERDICT: APPROVE\nORION_VERDICT: APPROVE\n'    > "$F/dup.txt"
 printf 'ORION_VERDICT: MAYBE\nORION_VERDICT: APPROVE\n'      > "$F/mixed.txt"
 printf 'ORION_VERDICT: APPROVE\ntrailing prose after verdict\n' > "$F/nonfinal.txt"
 printf 'orion_verdict: approve\n'                            > "$F/lower.txt"
+printf 'ORION_VERDICT: APPROVE\r\n'                          > "$F/crlf.txt"
+printf 'ORION_VERDICT:\r APPROVE\n'                          > "$F/crinject.txt"
+printf '  ORION_VERDICT: APPROVE\n'                          > "$F/leadspace.txt"
+printf 'ORION_VERDICT: APPROVE  \n'                          > "$F/trailspace.txt"
 
 runx "parser APPROVE"              0  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/approve.txt"
 assert_contains "parser APPROVE token" "APPROVE"
@@ -120,6 +124,10 @@ runx "parser duplicate markers -> 31"  31 env "PATH=$SAFE_PATH" bash "$PARSER" "
 runx "parser mixed valid+invalid -> 31" 31 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/mixed.txt"
 runx "parser non-final marker -> 32"   32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/nonfinal.txt"
 runx "parser lowercase -> 32 (strict)" 32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/lower.txt"
+runx "parser CRLF normal -> 0"      0  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/crlf.txt"
+runx "parser embedded-CR inject -> 32" 32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/crinject.txt"
+runx "parser leading space -> 32"   32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/leadspace.txt"
+runx "parser trailing space -> 32"  32 env "PATH=$SAFE_PATH" bash "$PARSER" "$F/trailspace.txt"
 runx "parser no-arg usage -> 2"     2  env "PATH=$SAFE_PATH" bash "$PARSER"
 runx "parser missing-file -> 2"     2  env "PATH=$SAFE_PATH" bash "$PARSER" "$F/does-not-exist.txt"
 
@@ -136,8 +144,11 @@ REPO="${WORK}/repo"
 mkrepo_with_change "$REPO"
 WO="${REPO}/work-order.md"
 printf '# WO\nIn scope: bump file.txt to v2.\n' > "$WO"
-EVN=0
-ev() { EVN=$((EVN+1)); printf '%s/ev/%s' "$WORK" "$EVN"; }
+# Unique evidence dir per call. Must use mktemp (not a shared counter): ev() is
+# invoked via $(ev) in a subshell, so a counter increment would not persist and
+# every call would collide on the same directory.
+mkdir -p "${WORK}/ev"
+ev() { mktemp -d "${WORK}/ev/r.XXXXXX"; }
 
 runx "bridge APPROVE -> 0"  0  env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$WO" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
 assert_contains "bridge prints APPROVE" "APPROVE"
@@ -170,6 +181,29 @@ printf '# WO\naws_secret_access_key = AKIA1234567890ABCDEF\n' > "$WO_SECRET"
 runx "bridge secret in work-order -> 50" 50 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$WO_SECRET" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)"
 runx "bridge secret + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$WO_SECRET" --commit HEAD --repo "$REPO" --evidence-dir "$(ev)" --allow-secrets
 rm -f "$WO_SECRET"
+
+# secret IN THE DIFF: must abort before persisting, leave no secret on disk;
+# with --allow-secrets it proceeds but the diff/prompt are redacted.
+REPO3="${WORK}/repo3"; mkrepo_with_change "$REPO3"
+printf '# WO3\nIn scope: x\n' > "$REPO3/wo.md"
+printf 'aws_secret_access_key = AKIA1234567890ABCDEF\n' > "$REPO3/leak.txt"
+git_here "$REPO3" add leak.txt wo.md; git_here "$REPO3" commit -q -m 'commit with secret'
+EVAB="$(ev)"
+runx "bridge secret in diff -> 50" 50 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO3/wo.md" --commit HEAD --repo "$REPO3" --evidence-dir "$EVAB"
+if LC_ALL=C grep -rq 'AKIA1234567890ABCDEF' "$EVAB" 2>/dev/null; then check "no raw secret persisted on abort" 0 1; else check "no raw secret persisted on abort" 0 0; fi
+[ ! -f "$EVAB/diff.patch" ] && check "no diff.patch written on secret abort" 0 0 || check "no diff.patch written on secret abort" 0 1
+
+EVRED="$(ev)"
+runx "bridge secret in diff + --allow-secrets -> 0" 0 env "PATH=$MOCK_PATH" "MOCK_CODEX_MODE=approve" bash "$BRIDGE" --work-order "$REPO3/wo.md" --commit HEAD --repo "$REPO3" --evidence-dir "$EVRED" --allow-secrets
+grep -q '<<redacted' "$EVRED/diff.patch" 2>/dev/null && check "diff.patch redacted" 0 0 || check "diff.patch redacted" 0 1
+LC_ALL=C grep -q 'AKIA1234567890ABCDEF' "$EVRED/diff.patch" 2>/dev/null && check "raw secret absent in diff.patch" 0 1 || check "raw secret absent in diff.patch" 0 0
+LC_ALL=C grep -q 'AKIA1234567890ABCDEF' "$EVRED/prompt.txt" 2>/dev/null && check "raw secret absent in prompt.txt" 0 1 || check "raw secret absent in prompt.txt" 0 0
+
+# relative work-order path must resolve against --repo, not the caller's CWD
+set +e
+OUT_LAST="$(cd "$WORK" && env "PATH=$SAFE_PATH" bash "$BRIDGE" --work-order docs-wo/UNIQUEWO123.md --commit HEAD --repo "$REPO" --evidence-dir "$(ev)" --dry-run 2>&1)"; rc=$?
+set -e
+check "bridge relative WO resolved against repo (outside cwd) -> 0" 0 "$rc"
 
 # empty diff: fresh repo with a single commit, nothing staged
 REPO2="${WORK}/repo2"; mkdir -p "$REPO2"

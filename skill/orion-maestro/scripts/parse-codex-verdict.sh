@@ -11,8 +11,9 @@
 #     marker, an unknown token, or a marker that is not the final content line.
 #
 # ACCEPTANCE CONTRACT (strict):
-#   The reviewer's output must end with EXACTLY ONE line that, after trimming
-#   surrounding whitespace and a trailing CR, equals one of:
+#   The reviewer's output must end with EXACTLY ONE line that, after removing at
+#   most a single trailing CR (CRLF), is BYTE-EXACT equal to one of (no leading
+#   or trailing whitespace, no embedded control characters):
 #
 #       ORION_VERDICT: APPROVE
 #       ORION_VERDICT: APPROVE WITH FIXES
@@ -83,16 +84,20 @@ if [ "$marker_lineno" != "$last_nonblank_lineno" ]; then
   die "invalid: ${MARKER} marker is not the final content line (line ${marker_lineno} of ${last_nonblank_lineno})" 32
 fi
 
-# ---- 3. Strict, exact acceptance of the marker line. ------------------------
-marker_text="$(printf '%s\n' "$content" | sed -n "${marker_lineno}p")"
-# Strip a trailing CR and surrounding whitespace ONLY (no decoration stripping).
-marker_text="$(printf '%s' "$marker_text" | tr -d '\r' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+# ---- 3. Strict, BYTE-EXACT acceptance of the marker line. -------------------
+# Read the raw marker line. The ONLY normalization allowed is removing a single
+# trailing CR (a CRLF line ending). We do NOT strip embedded control characters
+# or surrounding whitespace: doing so would let e.g. "ORION_VERDICT:\r APPROVE"
+# or "  ORION_VERDICT: APPROVE" be smuggled through as an approval. Anything but
+# the exact byte sequence is a non-approval.
+marker_raw="$(printf '%s\n' "$content" | sed -n "${marker_lineno}p")"
+marker_raw="${marker_raw%$'\r'}"
 
-case "$marker_text" in
+case "$marker_raw" in
   "ORION_VERDICT: APPROVE")            printf 'APPROVE\n';            exit 0  ;;
   "ORION_VERDICT: APPROVE WITH FIXES") printf 'APPROVE WITH FIXES\n'; exit 10 ;;
   "ORION_VERDICT: REJECT")             printf 'REJECT\n';             exit 20 ;;
   *)
-    die "invalid: marker line is not an exact verdict (got: '${marker_text}')" 32
+    die "invalid: marker line is not an exact verdict (got: '${marker_raw}')" 32
     ;;
 esac

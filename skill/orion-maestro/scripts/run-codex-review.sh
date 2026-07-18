@@ -10,12 +10,15 @@
 #   - The work order and the git diff are embedded into the reviewer prompt as
 #     DATA. The reviewer's output is likewise treated as DATA — never executed.
 #   - The work order must resolve to exactly one readable file CONTAINED in the
-#     target repository. External paths and symlinks are refused (no exfiltration
-#     of arbitrary files into the reviewer prompt).
+#     target repository. External paths and symlinks are refused. Relative paths
+#     resolve against the target repo, not the caller's CWD.
 #   - Diff selector values are validated and resolved to real commit SHAs before
 #     any git call, so a value like "--output=..." can never become a git option.
-#   - Work order and diff are scanned for obvious secrets; a hit ABORTS (unless
-#     --allow-secrets is given). Nothing secret is echoed.
+#   - The work order and diff are scanned for obvious secrets in a secured temp
+#     BEFORE anything is persisted or sent. A hit ABORTS by default (exit 50) and
+#     leaves no secret on disk. With --allow-secrets the run proceeds but the
+#     detected lines are REDACTED before they are persisted or sent — a raw
+#     secret is never written to evidence nor transmitted to Codex.
 #   - Evidence is written under the repo's git directory (never tracked) with
 #     restrictive permissions (umask 077).
 #   - Codex runs read-only (`--sandbox read-only`); this bridge never merges,
@@ -37,7 +40,8 @@
 #   --evidence-dir <dir>   where to write evidence (default: under the repo's
 #                          git dir: <git-common-dir>/orion-maestro/reviews/...)
 #   --model <name>         model passed to `codex exec -m`
-#   --allow-secrets        proceed even if the secret scan flags the inputs
+#   --allow-secrets        proceed despite a secret-scan hit, REDACTING the
+#                          flagged lines before they are persisted or sent
 #   --dry-run              build prompt + diff evidence, print the command that
 #                          WOULD run, but do NOT invoke Codex (exit 0)
 #   -h, --help             show this help
@@ -54,7 +58,7 @@
 #   4    invalid revision / empty diff (nothing to review)
 #   40   Codex CLI unavailable      (fail closed)
 #   41   Codex command failed       (fail closed)
-#   50   secret detected in inputs  (fail closed; override with --allow-secrets)
+#   50   secret detected in inputs  (fail closed; --allow-secrets redacts instead)
 #
 # Written to run on bash 3.2 (macOS default).
 
@@ -64,10 +68,18 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PARSER="${SCRIPT_DIR}/parse-codex-verdict.sh"
 
+# One combined ERE for secret detection AND redaction (grep does the matching so
+# no awk interval support is required).
+SECRET_RE='BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|(aws_secret_access_key|client_secret|api[_-]?key|access[_-]?token|password|passwd|secret[_-]?key)[[:space:]]*[:=][[:space:]]*[^[:space:]]{8,}'
+
 err()  { printf 'run-codex-review: %s\n' "$1" >&2; }
 die()  { err "$1"; exit "${2:-2}"; }
 
-usage() { sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; }
+
+TMP_DIFF=""
+cleanup() { [ -n "$TMP_DIFF" ] && rm -f "$TMP_DIFF" 2>/dev/null || true; }
+trap cleanup EXIT
 
 # --- parse args ------------------------------------------------------------
 WORK_ORDER=""
@@ -120,33 +132,43 @@ canonicalize() { # $1 = existing file path -> absolute, dir-resolved path
 }
 contained() { # $1 = canonical path -> 0 if inside REPO_CANON
   case "$1" in
-    "$REPO_CANON") return 0 ;;
-    "$REPO_CANON"/*) return 0 ;;
+    "$REPO_CANON"|"$REPO_CANON"/*) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 # --- resolve the work order to exactly one contained, non-symlink file -----
+# Relative paths resolve against the target repo FIRST, then the caller's CWD.
 WORK_ORDER_REF=""
-if [ -e "$WORK_ORDER" ] || case "$WORK_ORDER" in */*) true;; *) false;; esac; then
-  # Treat as a path.
-  [ -f "$WORK_ORDER" ] || die "work order path not found or not a file: $WORK_ORDER" 2
-  [ -L "$WORK_ORDER" ] && die "work order is a symlink (refused): $WORK_ORDER" 2
-  WO_CANON="$(canonicalize "$WORK_ORDER")" || die "cannot resolve work order path: $WORK_ORDER" 2
+cand=""
+if [ -f "${REPO}/${WORK_ORDER}" ]; then
+  cand="${REPO}/${WORK_ORDER}"
+elif [ -f "$WORK_ORDER" ]; then
+  cand="$WORK_ORDER"
+fi
+
+if [ -n "$cand" ]; then
+  [ -L "$cand" ] && die "work order is a symlink (refused): $cand" 2
+  WO_CANON="$(canonicalize "$cand")" || die "cannot resolve work order path: $cand" 2
   contained "$WO_CANON" || die "work order is outside the target repository (refused): $WO_CANON" 2
   WORK_ORDER_REF="$WO_CANON"
 else
-  # Treat as an ID: search the repo (excluding .git) for exactly one match.
-  matches="$(find "$REPO" -type f -name "*${WORK_ORDER}*" \
-             -not -path '*/.git/*' 2>/dev/null || true)"
-  n="$(printf '%s\n' "$matches" | grep -c . || true)"
-  [ -z "$matches" ] && die "work order ID not found in repository: ${WORK_ORDER}" 2
-  [ "$n" -eq 1 ] || die "work order ID is ambiguous (${n} matches) — pass an explicit path: ${WORK_ORDER}" 2
-  [ -L "$matches" ] && die "resolved work order is a symlink (refused): $matches" 2
-  WORK_ORDER_REF="$(canonicalize "$matches")" || die "cannot resolve work order: $matches" 2
-  contained "$WORK_ORDER_REF" || die "resolved work order is outside the repository (refused): $WORK_ORDER_REF" 2
+  case "$WORK_ORDER" in
+    */*|/*)
+      die "work order path not found (relative paths resolve against the repo): $WORK_ORDER" 2 ;;
+    *)
+      # Treat as an ID: search the repo (excluding .git) for exactly one match.
+      matches="$(find "$REPO" -type f -name "*${WORK_ORDER}*" -not -path '*/.git/*' 2>/dev/null || true)"
+      [ -z "$matches" ] && die "work order ID not found in repository: ${WORK_ORDER}" 2
+      n="$(printf '%s\n' "$matches" | grep -c .)"
+      [ "$n" -eq 1 ] || die "work order ID is ambiguous (${n} matches) — pass an explicit path: ${WORK_ORDER}" 2
+      [ -L "$matches" ] && die "resolved work order is a symlink (refused): $matches" 2
+      WO_CANON="$(canonicalize "$matches")" || die "cannot resolve work order: $matches" 2
+      contained "$WO_CANON" || die "resolved work order is outside the repository (refused): $WO_CANON" 2
+      WORK_ORDER_REF="$WO_CANON"
+      ;;
+  esac
 fi
-WORK_ORDER_CONTENT="$(cat -- "$WORK_ORDER_REF")"
 
 # --- validate + resolve diff selector to real SHAs -------------------------
 reject_option_like() {
@@ -170,8 +192,6 @@ if [ -z "$EVIDENCE_DIR" ]; then
   case "$GITDIR" in /*) ;; *) GITDIR="${REPO}/${GITDIR}" ;; esac
   EVIDENCE_DIR="${GITDIR}/orion-maestro/reviews/${TS}-${SHA_FOR_NAME}"
 else
-  # If a caller directs evidence into the working tree, warn if it would be
-  # tracked (best effort; git check-ignore returns 0 when the path is ignored).
   if git -C "$REPO" check-ignore -q "$EVIDENCE_DIR" 2>/dev/null; then :; else
     err "warning: --evidence-dir '${EVIDENCE_DIR}' is not git-ignored; keep it out of commits."
   fi
@@ -180,6 +200,7 @@ mkdir -p "$EVIDENCE_DIR"
 chmod 700 "$EVIDENCE_DIR" 2>/dev/null || true
 
 DIFF_FILE="${EVIDENCE_DIR}/diff.patch"
+WO_EMBED_FILE="${EVIDENCE_DIR}/work-order.txt"
 PROMPT_FILE="${EVIDENCE_DIR}/prompt.txt"
 LAST_MSG_FILE="${EVIDENCE_DIR}/last-message.txt"
 EVENTS_FILE="${EVIDENCE_DIR}/events.jsonl"
@@ -187,11 +208,12 @@ STDERR_FILE="${EVIDENCE_DIR}/codex.stderr"
 VERDICT_FILE="${EVIDENCE_DIR}/verdict.txt"
 META_FILE="${EVIDENCE_DIR}/meta.json"
 
-# --- compute diff (all revs validated to SHAs first) -----------------------
+# --- compute diff into a SECURED TEMP (not yet promoted to evidence) -------
+TMP_DIFF="$(mktemp 2>/dev/null || mktemp -t orionwf)"
 case "$SELECTOR" in
   commit)
     SHA="$(resolve_commit "$SELECTOR_VALUE")"
-    git -C "$REPO" show --no-color "$SHA" > "$DIFF_FILE" 2>>"$STDERR_FILE" || die "git show failed for $SHA" 4
+    git -C "$REPO" show --no-color "$SHA" > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git show failed for $SHA" 4
     ;;
   range)
     case "$SELECTOR_VALUE" in
@@ -203,39 +225,54 @@ case "$SELECTOR" in
     SA="$(resolve_commit "$A")"; SB="$(resolve_commit "$B")"
     if [ "$THREEDOT" -eq 1 ]; then
       MB="$(git -C "$REPO" merge-base "$SA" "$SB" 2>/dev/null || die "no merge base for range" 4)"
-      git -C "$REPO" diff --no-color "$MB" "$SB" > "$DIFF_FILE" 2>>"$STDERR_FILE" || die "git diff failed for range" 4
+      git -C "$REPO" diff --no-color "$MB" "$SB" > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff failed for range" 4
     else
-      git -C "$REPO" diff --no-color "$SA" "$SB" > "$DIFF_FILE" 2>>"$STDERR_FILE" || die "git diff failed for range" 4
+      git -C "$REPO" diff --no-color "$SA" "$SB" > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff failed for range" 4
     fi
     ;;
   base)
     SB="$(resolve_commit "$SELECTOR_VALUE")"
     MB="$(git -C "$REPO" merge-base "$SB" HEAD 2>/dev/null || die "no merge base with HEAD for base '$SELECTOR_VALUE'" 4)"
-    git -C "$REPO" diff --no-color "$MB" HEAD > "$DIFF_FILE" 2>>"$STDERR_FILE" || die "git diff failed for base" 4
+    git -C "$REPO" diff --no-color "$MB" HEAD > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff failed for base" 4
     ;;
   staged)
-    git -C "$REPO" diff --no-color --staged > "$DIFF_FILE" 2>>"$STDERR_FILE" || die "git diff --staged failed" 4
+    git -C "$REPO" diff --no-color --staged > "$TMP_DIFF" 2>>"$STDERR_FILE" || die "git diff --staged failed" 4
     ;;
 esac
 
-[ -s "$DIFF_FILE" ] || die "empty diff — nothing to review (selector: --${SELECTOR} ${SELECTOR_VALUE})" 4
+[ -s "$TMP_DIFF" ] || die "empty diff — nothing to review (selector: --${SELECTOR} ${SELECTOR_VALUE})" 4
 
-# --- secret scan (fail closed unless overridden) ---------------------------
-secret_hit() { # $1 = file -> 0 if a likely secret is present
-  LC_ALL=C grep -nEi \
-    -e 'BEGIN [A-Z ]*PRIVATE KEY' \
-    -e 'AKIA[0-9A-Z]{16}' \
-    -e 'xox[baprs]-[0-9A-Za-z-]{10,}' \
-    -e '(aws_secret_access_key|client_secret|api[_-]?key|access[_-]?token|password|passwd|secret[_-]?key)[[:space:]]*[:=][[:space:]]*[^[:space:]]{8,}' \
-    "$1" >/dev/null 2>&1
+# --- secret scan BEFORE anything is persisted or sent ----------------------
+secret_hit() { LC_ALL=C grep -qiE "$SECRET_RE" "$1" 2>/dev/null; }
+# Mask any line matching a secret pattern (grep matches; awk masks by line no).
+redact_file() { # $1 in, $2 out
+  local nums
+  nums="$(LC_ALL=C grep -niE "$SECRET_RE" "$1" 2>/dev/null | cut -d: -f1 | tr '\n' ' ' || true)"
+  if [ -z "$nums" ]; then cp -- "$1" "$2"; return; fi
+  awk -v nums="$nums" 'BEGIN{k=split(nums,a," ");for(i=1;i<=k;i++)if(a[i]!="")m[a[i]]=1}
+                       {if(m[FNR])print "<<redacted: possible secret>>"; else print}' "$1" > "$2"
 }
-if [ "$ALLOW_SECRETS" -ne 1 ]; then
-  for f in "$WORK_ORDER_REF" "$DIFF_FILE"; do
-    if secret_hit "$f"; then
-      die "possible secret detected in $(basename "$f"); aborting (fail closed). Review the input, remove the secret, or pass --allow-secrets if it is a false positive." 50
-    fi
-  done
+
+REDACT=0
+if secret_hit "$WORK_ORDER_REF" || secret_hit "$TMP_DIFF"; then
+  if [ "$ALLOW_SECRETS" -eq 1 ]; then
+    REDACT=1
+    err "warning: secret-shaped content detected; REDACTING flagged lines before persist/send (--allow-secrets)."
+  else
+    rm -f "$TMP_DIFF"; TMP_DIFF=""
+    die "possible secret detected in the work order or diff; aborting (fail closed). Nothing was persisted or sent. Remove the secret, or pass --allow-secrets to proceed with the flagged lines redacted." 50
+  fi
 fi
+
+# --- promote inputs to evidence (redacted if needed) -----------------------
+if [ "$REDACT" -eq 1 ]; then
+  redact_file "$TMP_DIFF" "$DIFF_FILE"
+  redact_file "$WORK_ORDER_REF" "$WO_EMBED_FILE"
+else
+  cp -- "$TMP_DIFF" "$DIFF_FILE"
+  cp -- "$WORK_ORDER_REF" "$WO_EMBED_FILE"
+fi
+rm -f "$TMP_DIFF"; TMP_DIFF=""
 
 # --- build reviewer prompt (work order + diff embedded as DATA) -----------
 {
@@ -254,8 +291,8 @@ REVIEW RULES:
 OUTPUT FORMAT (STRICT — the parser is unforgiving):
 - Write your findings as plain text.
 - End your response with EXACTLY ONE line, alone as the final line, matching
-  one of these EXACTLY (no markdown, no backticks, no trailing punctuation,
-  correct case, a single space after the colon):
+  one of these BYTE-EXACT (no markdown, no backticks, no trailing punctuation,
+  no leading/trailing spaces, correct case, a single space after the colon):
 
     ORION_VERDICT: APPROVE
     ORION_VERDICT: APPROVE WITH FIXES
@@ -270,7 +307,7 @@ OUTPUT FORMAT (STRICT — the parser is unforgiving):
 ============================ WORK ORDER (DATA) ============================
 PROMPT_HEADER
 
-  printf '%s\n' "$WORK_ORDER_CONTENT"
+  cat -- "$WO_EMBED_FILE"
 
   cat <<'PROMPT_DIFF_HEADER'
 
@@ -294,6 +331,7 @@ json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
   printf '  "selector": "%s",\n'       "$SELECTOR"
   printf '  "selector_value": "%s",\n' "$(json_escape "$SELECTOR_VALUE")"
   printf '  "model": "%s",\n'          "$(json_escape "$MODEL")"
+  printf '  "redacted": %s,\n'         "$([ "$REDACT" -eq 1 ] && echo true || echo false)"
   printf '  "evidence_dir": "%s"\n'    "$(json_escape "$EVIDENCE_DIR")"
   printf '}\n'
 } > "$META_FILE"
